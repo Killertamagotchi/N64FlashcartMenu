@@ -8,16 +8,17 @@
 
 #include "../cart_load.h"
 #include "../fonts.h"
+#include "../ui_components/constants.h"
 #include "../zip_entry_count.h"
 #include "utils/fs.h"
 #include "views.h"
 #include "../sound.h"
 
 static const char *archive_extensions[] = { "zip", NULL };
-static const char *cheat_extensions[] = {"cht", "cheats", "datel", "gameshark", NULL};
+static const char *cheat_extensions[] = {"cht", "datel", NULL};
 static const char *disk_extensions[] = { "ndd", NULL };
 static const char *emulator_extensions[] = { "nes", "sfc", "smc", "gb", "gbc", "sms", "gg", "sg", "chf", "rzx", "mx1", "mx2", "emu", NULL };
-static const char *image_extensions[] = { "png", NULL };
+static const char *image_extensions[] = { "png", "jpg", "jpeg", NULL };
 static const char *music_extensions[] = { "mp3", NULL };
 static const char *n64_rom_extensions[] = { "z64", "n64", "v64", "rom", NULL };
 static const char *patch_extensions[] = { "bps", "ips", "aps", "ups", "xdelta", NULL };
@@ -416,6 +417,9 @@ static bool reload_directory (menu_t *menu) {
     if (menu->browser.selected >= menu->browser.entries) {
         menu->browser.selected = menu->browser.entries - 1;
     }
+    if ((menu->browser.selected < 0) && (menu->browser.entries > 0)) {
+        menu->browser.selected = 0;
+    }
     menu->browser.entry = menu->browser.selected >= 0 ? &menu->browser.list[menu->browser.selected] : NULL;
 
     return false;
@@ -551,9 +555,7 @@ static component_context_menu_t settings_context_menu = {
         { .text = "Controller Pak manager", .action = set_menu_next_mode, .arg = (void *) (MENU_MODE_CONTROLLER_PAKFS) },
         { .text = "Menu settings", .action = set_menu_next_mode, .arg = (void *) (MENU_MODE_SETTINGS_EDITOR) },
         { .text = "Time (RTC) settings", .action = set_menu_next_mode, .arg = (void *) (MENU_MODE_RTC) },
-        { .text = "Menu information", .action = set_menu_next_mode, .arg = (void *) (MENU_MODE_CREDITS) },
-        { .text = "Flashcart information", .action = set_menu_next_mode, .arg = (void *) (MENU_MODE_FLASHCART) },
-        { .text = "N64 information", .action = set_menu_next_mode, .arg = (void *) (MENU_MODE_SYSTEM_INFO) },
+        { .text = "Device information", .action = set_menu_next_mode, .arg = (void *) (MENU_MODE_CREDITS) },
         COMPONENT_CONTEXT_MENU_LIST_END,
     }
 };
@@ -644,12 +646,18 @@ static void process (menu_t *menu) {
                 menu->next_mode = MENU_MODE_LOAD_ROM;
                 break;
             case ENTRY_TYPE_ROM_CHEAT:
-                menu->next_mode = MENU_MODE_FILE_INFO; // FIXME: Implement MENU_MODE_LOAD_ROM_CHEAT.
+                // Try the Datel Code Editor first; it falls back to the text viewer
+                // itself if the file can't actually be read as a cheat file.
+                menu->datel_editor.standalone_path = path_clone_push(menu->browser.directory, menu->browser.entry->name);
+                menu->datel_editor.return_mode = MENU_MODE_BROWSER;
+                menu->next_mode = MENU_MODE_DATEL_CODE_EDITOR;
                 break;
             case ENTRY_TYPE_ROM_PATCH:
                 menu->next_mode = MENU_MODE_FILE_INFO; // FIXME: Implement MENU_MODE_LOAD_ROM_PATCH.
                 break;
             case ENTRY_TYPE_TEXT:
+                menu->text_viewer.return_mode = MENU_MODE_BROWSER;
+                menu->text_viewer.content = NULL;
                 menu->next_mode = MENU_MODE_TEXT_VIEWER;
                 break;
             case ENTRY_TYPE_ROM_META:
@@ -695,7 +703,7 @@ static void draw (menu_t *menu, surface_t *d) {
 
     ui_components_layout_draw_tabbed();
 
-    ui_components_file_list_draw(menu->browser.list, menu->browser.entries, menu->browser.selected);
+    ui_components_file_list_draw(menu->browser.list, menu->browser.entries, menu->browser.selected, LIST_ENTRIES, true, NULL, NULL);
 
     const char *action = NULL;
 
@@ -706,6 +714,7 @@ static void draw (menu_t *menu, surface_t *d) {
             case ENTRY_TYPE_DISK: action = "A: Load"; break;
             case ENTRY_TYPE_IMAGE: action = "A: Show"; break;
             case ENTRY_TYPE_TEXT: action = "A: View"; break;
+            case ENTRY_TYPE_ROM_CHEAT: action = "A: Edit"; break;
             case ENTRY_TYPE_MUSIC: action = "A: Play"; break;
             case ENTRY_TYPE_ARCHIVE: action = "A: Open"; break;
             default: action = "A: Info"; break;
@@ -733,7 +742,7 @@ static void draw (menu_t *menu, surface_t *d) {
         ui_components_actions_bar_text_draw(
             STL_DEFAULT,
             ALIGN_CENTER, VALIGN_TOP,
-            "C-▼▲ Fast Scroll | ◀ Tabs ▶ \n"
+            "C-▼/▲ Fast Scroll | ◀ Tabs ▶ \n"
             "%s",
             ctime(&menu->current_time)
         );
@@ -741,7 +750,7 @@ static void draw (menu_t *menu, surface_t *d) {
         ui_components_actions_bar_text_draw(
             STL_DEFAULT,
             ALIGN_CENTER, VALIGN_TOP,
-            "C-▼▲ Fast Scroll | ◀ Tabs ▶ \n"
+            "C-▼/▲ Fast Scroll | ◀ Tabs ▶ \n"
             "\n"
         );
     }
@@ -753,6 +762,29 @@ static void draw (menu_t *menu, surface_t *d) {
     rdpq_detach_show();
 }
 
+
+static void reload_if_requested (menu_t *menu) {
+    // An open archive keeps the request until the browser goes out of the archive
+    if (!menu->browser.reload || menu->browser.archive) {
+        return;
+    }
+
+    // An open context menu keeps the request, because its actions use the selected entry
+    if ((entry_context_menu.row_selected >= 0) || (archive_context_menu.row_selected >= 0)) {
+        return;
+    }
+
+    menu->browser.reload = false;
+    if (reload_directory(menu)) {
+        menu_show_error(
+            menu,
+            directory_entry_limit_exceeded
+                ? "Current directory is too large for Jumper Pak\nUse an Expansion Pak"
+                : "Error while reloading current directory"
+        );
+        menu->browser.valid = false;
+    }
+}
 
 void view_browser_init (menu_t *menu) {
     if (!menu->browser.valid) {
@@ -787,21 +819,15 @@ void view_browser_init (menu_t *menu) {
         menu->browser.select_file = NULL;
     }
 
-    if (menu->browser.reload) {
-        menu->browser.reload = false;
-        if (reload_directory(menu)) {
-            menu_show_error(
-                menu,
-                directory_entry_limit_exceeded
-                    ? "Current directory is too large for Jumper Pak\nUse an Expansion Pak"
-                    : "Error while reloading current directory"
-            );
-            menu->browser.valid = false;
-        }
-    }
+    reload_if_requested(menu);
 }
 
 void view_browser_display (menu_t *menu, surface_t *display) {
+    // Files can change while the browser is on screen (see usb_comm.c)
+    if (menu->browser.valid) {
+        reload_if_requested(menu);
+    }
+
     process(menu);
 
     draw(menu, display);

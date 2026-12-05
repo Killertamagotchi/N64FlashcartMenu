@@ -47,6 +47,7 @@ SRCS = \
 	libs/miniz/miniz_tinfl.c \
 	libs/miniz/miniz_zip.c \
 	libs/miniz/miniz.c \
+	libs/tjpgd/tjpgd.c \
 	menu/ini_parser.c \
 	menu/actions.c \
 	menu/audio_player.c \
@@ -105,10 +106,13 @@ FONTS = \
 SOUNDS_WAV = \
 	cursorsound.wav \
 	back.wav \
-	bgm.wav \
+	blue_horizon.wav \
 	enter.wav \
 	error.wav \
-	settings.wav
+	flying_dreams.wav \
+	settings.wav \
+	warm_waves.wav \
+	white_stones.wav
 
 SOUNDS_XM ?=
 
@@ -191,7 +195,7 @@ all: $(OUTPUT_DIR)/$(PROJECT_NAME).n64 64drive ed64 ed64-clone sc64
 
 clean:
 	@rm -f ./$(FILESYSTEM)
-	@find ./$(FILESYSTEM_DIR)/menu/ -type d -empty -delete
+	@if [ -d "./$(FILESYSTEM_DIR)/menu" ]; then find "./$(FILESYSTEM_DIR)/menu" -type d -empty -delete; fi
 	@rm -rf ./$(BUILD_DIR) ./$(OUTPUT_DIR)
 .PHONY: clean
 

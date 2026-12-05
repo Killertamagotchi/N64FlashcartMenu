@@ -5,17 +5,21 @@
 #include "../sound.h"
 #include "boot/boot.h"
 #include "utils/fs.h"
+#include "../ui_components/constants.h"
 #include "views.h"
 #include <string.h>
 
 static bool show_extra_info_message = false;
 static bool show_advanced_info_message = false;
 static bool show_expansion_pak_warning = false;
+static bool boot_without_cheats = false;
 static component_boxart_t *boxart;
+static component_boxart_t *pending_boxart;
+static bool boxart_sd_fallback_attempted = false;
 static char *rom_filename = NULL;
 
 static int16_t current_metadata_image_index = 0;
-static const file_image_type_t metadata_image_filename_cache[] = {
+static const file_image_type_t metadata_image_types[] = {
     IMAGE_BOXART_FRONT,
     IMAGE_BOXART_BACK,
     IMAGE_BOXART_LEFT,
@@ -25,45 +29,74 @@ static const file_image_type_t metadata_image_filename_cache[] = {
     IMAGE_GAMEPAK_FRONT,
     IMAGE_GAMEPAK_BACK
 };
-static const uint16_t metadata_image_filename_cache_length = sizeof(metadata_image_filename_cache) / sizeof(metadata_image_filename_cache[0]);
-static bool metadata_image_available[sizeof(metadata_image_filename_cache) / sizeof(metadata_image_filename_cache[0])] = {false};
+#define METADATA_IMAGE_CACHE_MAX (6 /* boxart */ + 2 /* cartart */ + ROM_METADATA_MAX_SCREENSHOTS /* screenshots */)
+static const uint16_t metadata_image_type_count = sizeof(metadata_image_types) / sizeof(metadata_image_types[0]);
+static const char *metadata_image_names[METADATA_IMAGE_CACHE_MAX];
+static bool metadata_image_embedded[METADATA_IMAGE_CACHE_MAX];
+static bool metadata_image_available[METADATA_IMAGE_CACHE_MAX];
+static uint16_t metadata_image_count;
 static bool metadata_images_scanned = false;
+
+static char *full_description_cache = NULL;
+static bool full_description_cache_loaded = false;
+
+static bool advanced_homebrew_info_computed = false;
+static rom_libdragon_version_t advanced_homebrew_libdragon_version;
 
 static void scan_metadata_images(menu_t *menu) {
     if (metadata_images_scanned) {
         return;
     }
 
-    path_t *path = path_init(menu->storage_prefix, "menu/metadata"); // should be METADATA_BASE_DIRECTORY
-    char game_code_path[50];
+    metadata_image_count = 0;
+    if (menu->load.rom_info.meta.metadata_zip_path) {
+        const char *filenames[METADATA_IMAGE_CACHE_MAX];
+        bool supported[METADATA_IMAGE_CACHE_MAX];
+        size_t filename_count = 0;
 
-    if (menu->load.rom_info.game_code[1] == 'E' && menu->load.rom_info.game_code[2] == 'D') {
-        // This is using a homebrew ROM ID, use the title for the file name instead.
-        // Create a null-terminated copy of the title for safe string operations
-        char safe_title[21];  // 20 chars + null terminator
-        memcpy(safe_title, menu->load.rom_info.title, 20);
-        safe_title[20] = '\0';
-        
-        snprintf(game_code_path, sizeof(game_code_path), "homebrew/%s", safe_title); // should be HOMEBREW_ID_SUBDIRECTORY
-        path_push(path, game_code_path);
-    }
-    else {
-        snprintf(game_code_path, sizeof(game_code_path), "%c/%c/%c/%c",
-            menu->load.rom_info.game_code[0],
-            menu->load.rom_info.game_code[1],
-            menu->load.rom_info.game_code[2],
-            menu->load.rom_info.game_code[3]);
-        path_push(path, game_code_path);
+        for (uint16_t i = 0; i < 6 && filename_count < METADATA_IMAGE_CACHE_MAX; i++) {
+            if (menu->load.rom_info.meta.boxart[i] && menu->load.rom_info.meta.boxart[i][0]) {
+                filenames[filename_count++] = menu->load.rom_info.meta.boxart[i];
+            }
+        }
+        for (uint16_t i = 0; i < 2 && filename_count < METADATA_IMAGE_CACHE_MAX; i++) {
+            if (menu->load.rom_info.meta.cartart[i] && menu->load.rom_info.meta.cartart[i][0]) {
+                filenames[filename_count++] = menu->load.rom_info.meta.cartart[i];
+            }
+        }
+        for (uint16_t i = 0; i < menu->load.rom_info.meta.screenshot_count
+                && filename_count < METADATA_IMAGE_CACHE_MAX; i++) {
+            if (menu->load.rom_info.meta.screenshots[i]
+                    && menu->load.rom_info.meta.screenshots[i][0]) {
+                filenames[filename_count++] = menu->load.rom_info.meta.screenshots[i];
+            }
+        }
 
-        if (!directory_exists(path_get(path))) { // Allow boxart to not specify the region code.
-            path_pop(path);
+        if (filename_count > 0
+                && rom_info_metadata_images_supported(&menu->load.rom_info, filenames,
+                                                     filename_count, supported)) {
+            for (size_t i = 0; i < filename_count; i++) {
+                if (supported[i]) {
+                    metadata_image_names[metadata_image_count] = filenames[i];
+                    metadata_image_embedded[metadata_image_count] = true;
+                    metadata_image_available[metadata_image_count++] = true;
+                }
+            }
+        }
+
+        if (metadata_image_count > 0) {
+            metadata_images_scanned = true;
+            return;
         }
     }
+
+    path_t *path = rom_info_resolve_metadata_directory(
+        menu->storage_prefix, METADATA_BASE_DIRECTORY, menu->load.rom_info.game_code, menu->load.rom_info.title, NULL);
 
     bool dir_exists = directory_exists(path_get(path));
 
     if (dir_exists) {
-        // Filenames array matches metadata_image_filename_cache order for indexed access
+        // Filenames array matches metadata_image_types order for indexed access
         // Note: This mapping is also present in boxart.c but duplicated here
         // for efficient scanning without calling into the component layer
         char *filenames[] = {
@@ -77,32 +110,173 @@ static void scan_metadata_images(menu_t *menu) {
             "gamepak_back.png"
         };
 
-        for (uint16_t i = 0; i < metadata_image_filename_cache_length; i++) {
+        for (uint16_t i = 0; i < metadata_image_type_count; i++) {
             path_push(path, filenames[i]);
+            metadata_image_names[i] = filenames[i];
+            metadata_image_embedded[i] = false;
             metadata_image_available[i] = file_exists(path_get(path));
             path_pop(path);
         }
+        metadata_image_count = metadata_image_type_count;
     } else {
         // No directory exists, mark all images as unavailable
-        for (uint16_t i = 0; i < metadata_image_filename_cache_length; i++) {
+        metadata_image_count = metadata_image_type_count;
+        for (uint16_t i = 0; i < metadata_image_count; i++) {
             metadata_image_available[i] = false;
         }
     }
 
-    debugf("Metadata: Scanned metadata for ROM ID %s. \n", game_code_path);
+    debugf("Metadata: Scanned metadata for ROM at %s. \n", path_get(path));
 
     path_free(path);
     metadata_images_scanned = true;
 }
 
-static const char *format_rom_description(menu_t *menu) {
-    const char *rom_description = NULL;
-
-    if (menu->load.rom_info.meta.short_description != NULL && strlen(menu->load.rom_info.meta.short_description) > 0) {
-        rom_description = menu->load.rom_info.meta.short_description;
+static const char *load_full_description(menu_t *menu) {
+    if (full_description_cache_loaded) {
+        return full_description_cache;
     }
 
-    return rom_description ? rom_description : "No description available.";
+    full_description_cache_loaded = true;
+
+    if (!menu->load.rom_info.meta.long_description_fn ||
+        menu->load.rom_info.meta.long_description_fn[0] == '\0') {
+        return NULL;
+    }
+
+    debugf("[DESC] loading '%s' (zip='%s')\n",
+        menu->load.rom_info.meta.long_description_fn,
+        menu->load.rom_info.meta.metadata_zip_path ? menu->load.rom_info.meta.metadata_zip_path : "(none)");
+
+    // Metadata sourced from a ZIP (a .meta file, or a ZIP embedded in the ROM itself)
+    // stores the long description as a file entry within that same ZIP archive,
+    // just like boxart/screenshot images.
+    if (menu->load.rom_info.meta.metadata_zip_path) {
+        uint8_t *data = NULL;
+        size_t size = 0;
+
+        if (rom_info_extract_metadata_image(&menu->load.rom_info, menu->load.rom_info.meta.long_description_fn,
+                                            &data, &size) && data && size > 0) {
+            full_description_cache = malloc(size + 1);
+            if (full_description_cache) {
+                memcpy(full_description_cache, data, size);
+                full_description_cache[size] = '\0';
+            }
+        }
+        free(data);
+        return full_description_cache;
+    }
+
+    // Otherwise, metadata was sourced from a flat metadata.ini, which rom_info.c itself
+    // tries to load first from right next to the ROM, only falling back to the shared
+    // metadata database if that file doesn't exist. Mirror the same order here, since
+    // the long description is a sibling text file wherever that metadata.ini was found.
+    path_t *desc_path = path_clone(menu->load.rom_path);
+    path_pop(desc_path); // directory containing the ROM
+    path_push(desc_path, menu->load.rom_info.meta.long_description_fn);
+
+    if (!file_exists(path_get(desc_path))) {
+        path_free(desc_path);
+
+        bool used_region_code = false;
+        path_t *desc_dir = rom_info_resolve_metadata_directory(
+            menu->storage_prefix, METADATA_BASE_DIRECTORY, menu->load.rom_info.game_code, menu->load.rom_info.title,
+            &used_region_code);
+
+        desc_path = path_clone_push(desc_dir, menu->load.rom_info.meta.long_description_fn);
+
+        // The description file is frequently shared across regions and may live in the
+        // parent (region-less) directory even when metadata.ini itself is region-specific.
+        // Pop the region component from the directory alone (not desc_path, which may
+        // have a long_description_fn containing its own subdirectory components, e.g.
+        // "text/description.txt") before re-appending the filename.
+        if (used_region_code && !file_exists(path_get(desc_path))) {
+            path_free(desc_path);
+            path_pop(desc_dir); // remove region letter
+            desc_path = path_clone_push(desc_dir, menu->load.rom_info.meta.long_description_fn);
+        }
+
+        path_free(desc_dir);
+    }
+
+    char *desc_file_path = (char *)path_get(desc_path);
+
+    if (file_exists(desc_file_path)) {
+        FILE *f = fopen(desc_file_path, "r");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long size = ftell(f);
+            fseek(f, 0, SEEK_SET);
+
+            if (size > 0 && size <= 64 * 1024) {
+                full_description_cache = malloc(size + 1);
+                if (full_description_cache) {
+                    if (fread(full_description_cache, 1, size, f) == (size_t)size) {
+                        full_description_cache[size] = '\0';
+                        fclose(f);
+                        debugf("[DESC] loaded %ld bytes from '%s'\n", size, desc_file_path);
+                        path_free(desc_path);
+                        return full_description_cache;
+                    }
+                    free(full_description_cache);
+                    full_description_cache = NULL;
+                }
+            }
+            fclose(f);
+        }
+    }
+
+    debugf("[DESC] '%s' not found\n", desc_file_path);
+    path_free(desc_path);
+    return NULL;
+}
+
+#define ROM_DESCRIPTION_INLINE_BODY_MAX 110
+
+static const char *format_rom_description(menu_t *menu) {
+    static char description_display_buffer[ROM_DESCRIPTION_INLINE_BODY_MAX + 16];
+
+    const char *short_description =
+        (menu->load.rom_info.meta.short_description != NULL && strlen(menu->load.rom_info.meta.short_description) > 0)
+        ? menu->load.rom_info.meta.short_description
+        : "No description available.";
+
+    // Only check for a full/long description when the setting is enabled; its presence
+    // just adds an indicator here, the short description is still what's shown inline.
+    bool has_full_description = false;
+    if (menu->settings.show_full_rom_descriptions) {
+        const char *full_desc = load_full_description(menu);
+        has_full_description = (full_desc != NULL && full_desc[0] != '\0');
+    }
+
+    size_t len = strlen(short_description);
+    bool truncated = len > ROM_DESCRIPTION_INLINE_BODY_MAX;
+    size_t copy_len = truncated ? ROM_DESCRIPTION_INLINE_BODY_MAX : len;
+
+    if (truncated) {
+        // Avoid splitting a multi-byte UTF-8 sequence: back up over any continuation
+        // bytes (10xxxxxx) so the cut lands on a complete code-point boundary.
+        while (copy_len > 0 && (short_description[copy_len] & 0xC0) == 0x80) {
+            copy_len--;
+        }
+    }
+
+    if (!truncated && !has_full_description) {
+        return short_description;
+    }
+
+    char body[ROM_DESCRIPTION_INLINE_BODY_MAX + 1];
+    memcpy(body, short_description, copy_len);
+    body[copy_len] = '\0';
+
+    if (has_full_description) {
+        // A full/long description is available; the ellipsis and down arrow hint that
+        // pressing Down opens the complete, scrollable text.
+        snprintf(description_display_buffer, sizeof(description_display_buffer), "%s... ▼", body);
+    } else {
+        snprintf(description_display_buffer, sizeof(description_display_buffer), "%s...", body);
+    }
+    return description_display_buffer;
 }
 
 static char *convert_error_message (rom_err_t err) {
@@ -176,12 +350,12 @@ static const char *format_rom_save_type (rom_save_type_t save_type, bool support
     }
 }
 
-static const char *format_rom_tv_type (rom_tv_type_t tv_type) {
+static const char *format_rom_tv_type (rom_tv_type_t tv_type, bool region_free) {
     switch (tv_type) {
-        case ROM_TV_TYPE_PAL: return "PAL";
-        case ROM_TV_TYPE_NTSC: return "NTSC";
-        case ROM_TV_TYPE_MPAL: return "MPAL";
-        default: return "Unknown";
+        case ROM_TV_TYPE_PAL: return region_free ? "PAL (Region-free)" : "PAL";
+        case ROM_TV_TYPE_NTSC: return region_free ? "NTSC (Region-free)" : "NTSC";
+        case ROM_TV_TYPE_MPAL: return region_free ? "MPAL (Region-free)" : "MPAL";
+        default: return region_free ? "Global (Region-free)" : "Unknown";
     }
 }
 
@@ -189,7 +363,7 @@ static const char *format_rom_expansion_pak_info (rom_expansion_pak_t expansion_
     switch (expansion_pak_info) {
         case EXPANSION_PAK_REQUIRED: return "Required"; // This ROM requires the Expansion Pak to run.
         case EXPANSION_PAK_RECOMMENDED: return "Recommended"; // This ROM will run without the Expansion Pak, but will have limited functionality or performance.
-        case EXPANSION_PAK_UNUSED: return "Unused"; // This ROM will does not use the Expansion Pak.
+        case EXPANSION_PAK_UNUSED: return "Not used"; // This ROM does not use the Expansion Pak.
         case EXPANSION_PAK_FAULTY: return "May require ROM patch";
         default: return "Unspecified"; // This ROM will probably run without the Expansion Pak, and will have full functionality.
     }
@@ -316,6 +490,13 @@ static void set_cheat_option(menu_t *menu, void *arg) {
     else {
         bool enabled = (bool)arg;
         rom_config_setting_set_cheats(menu->load.rom_path, &menu->load.rom_info, enabled);
+        if (enabled && !cheats_loaded_for_rom_path(menu->load.rom_path)) {
+            // Load the cheat list right away so it's ready to apply without requiring a
+            // separate Datel Code Editor visit first. Skipped if the user already applied
+            // (possibly unsaved) changes via the editor for this exact ROM, so enabling
+            // the setting afterwards doesn't discard them.
+            load_cheats_for_rom_path(menu->load.rom_path);
+        }
         menu->browser.reload = true;
     }
 }
@@ -353,12 +534,37 @@ static void add_favorite (menu_t *menu, void *arg) {
 
 static void iterate_metadata_image(menu_t *menu, int direction) {
     scan_metadata_images(menu);
+    if (metadata_image_count == 0) return;
+    bool has_available_image = false;
+    for (uint16_t i = 0; i < metadata_image_count; i++) {
+        if (metadata_image_available[i]) {
+            has_available_image = true;
+            break;
+        }
+    }
+    if (!has_available_image) return;
+
     bool low_memory_mode = !is_memory_expanded();
+
+    // In expanded-memory mode the current boxart isn't freed up front before swapping
+    // (unlike low-memory mode, where freeing it also aborts its decode via
+    // ui_components_boxart_free()). If it's still loading, the single-instance PNG decoder
+    // is busy, so any new extraction attempt here would just waste a ZIP extraction and
+    // fail with PNG_ERR_BUSY. Skip it and let the current decode finish first. Also skip
+    // while a pending_boxart swap is outstanding (even once its decode has finished but
+    // before view_load_rom_display() promotes it), otherwise a new swap here would
+    // overwrite pending_boxart and leak its component and decoded surface.
+    if (!low_memory_mode && (pending_boxart != NULL ||
+                             (boxart != NULL && boxart->loading))) {
+        return;
+    }
+
     int16_t previous_metadata_image_index = current_metadata_image_index;
 
     // Transverse to next/previous available image based on direction (1 = next, -1 = previous)
     int16_t start_metadata_image_index = current_metadata_image_index;
-    int16_t new_metadata_image_index = (current_metadata_image_index + direction + metadata_image_filename_cache_length) % metadata_image_filename_cache_length;
+    int16_t new_metadata_image_index = (current_metadata_image_index + direction + metadata_image_count) % metadata_image_count;
+    bool swapped = false;
 
     // Find next available image from our cached list
     while (new_metadata_image_index != start_metadata_image_index) {
@@ -369,40 +575,98 @@ static void iterate_metadata_image(menu_t *menu, int direction) {
                 boxart = NULL;
             }
 
-            // ui_components_boxart_init returns NULL if PNG decoder is busy
-            component_boxart_t *new_boxart = ui_components_boxart_init(
-                menu->storage_prefix,
-                menu->load.rom_info.game_code,
-                menu->load.rom_info.title,
-                metadata_image_filename_cache[new_metadata_image_index]
-            );
+            component_boxart_t *new_boxart = NULL;
+            if (metadata_image_embedded[new_metadata_image_index]) {
+                uint8_t *data = NULL;
+                size_t size = 0;
+                if (!is_memory_expanded()) {
+                    ui_components_background_image_free_only();
+                }
+                if (rom_info_extract_metadata_image(
+                        &menu->load.rom_info,
+                        metadata_image_names[new_metadata_image_index],
+                        &data, &size)) {
+                    new_boxart = !is_memory_expanded()
+                        ? ui_components_boxart_init_mem_into(
+                            metadata_image_names[new_metadata_image_index], data, size,
+                            BOXART_WIDTH_MAX, BOXART_HEIGHT_MAX,
+                            ui_components_background_get_decode_buffer())
+                        : ui_components_boxart_init_mem(
+                            metadata_image_names[new_metadata_image_index], data, size,
+                            BOXART_WIDTH_MAX, BOXART_HEIGHT_MAX);
+                }
+                if (new_boxart == NULL) {
+                    ui_components_background_reload();
+                }
+            } else {
+                new_boxart = ui_components_boxart_init(
+                    menu->storage_prefix,
+                    menu->load.rom_info.game_code,
+                    menu->load.rom_info.title,
+                    metadata_image_types[new_metadata_image_index]
+                );
+            }
 
             if (new_boxart != NULL) {
-                // Only free old boxart after successful new allocation
                 if (!low_memory_mode) {
-                    ui_components_boxart_free(boxart);
+                    // Keep the current art visible until the new PNG has decoded.
+                    pending_boxart = new_boxart;
+                } else {
+                    boxart = new_boxart;
                 }
-                boxart = new_boxart;
                 current_metadata_image_index = new_metadata_image_index;
+                // The user picked a different image; allow the SD-card fallback in
+                // view_load_rom_display() to run again if this new one fails to decode.
+                boxart_sd_fallback_attempted = false;
                 sound_play_effect(SFX_SETTING);
-                break;
-            } else if (low_memory_mode) {
-                // Best effort restore of previous image after a failed low-memory swap.
-                if (metadata_image_available[previous_metadata_image_index]) {
-                    boxart = ui_components_boxart_init(
-                        menu->storage_prefix,
-                        menu->load.rom_info.game_code,
-                        menu->load.rom_info.title,
-                        metadata_image_filename_cache[previous_metadata_image_index]
-                    );
-                }
-                if (boxart == NULL) {
-                    menu_show_error(menu, "Could not swap boxart image");
-                }
+                swapped = true;
                 break;
             }
+            // Extraction/decode failed. Rather than getting stuck on this entry, keep
+            // searching the remaining candidates for one that actually loads (on Jumper
+            // Pak, boxart is already NULL here, since it was freed above).
         }
-        new_metadata_image_index = (new_metadata_image_index + direction + metadata_image_filename_cache_length) % metadata_image_filename_cache_length;
+        new_metadata_image_index = (new_metadata_image_index + direction + metadata_image_count) % metadata_image_count;
+    }
+
+    if (!swapped && low_memory_mode && boxart == NULL) {
+        // Every other candidate failed to load; best-effort restore of the previous image
+        // so the screen doesn't stay blank.
+        if (metadata_image_available[previous_metadata_image_index]) {
+            if (metadata_image_embedded[previous_metadata_image_index]) {
+                uint8_t *data = NULL;
+                size_t size = 0;
+                if (!is_memory_expanded()) {
+                    ui_components_background_image_free_only();
+                }
+                if (rom_info_extract_metadata_image(
+                        &menu->load.rom_info,
+                        metadata_image_names[previous_metadata_image_index],
+                        &data, &size)) {
+                    boxart = !is_memory_expanded()
+                        ? ui_components_boxart_init_mem_into(
+                            metadata_image_names[previous_metadata_image_index], data, size,
+                            BOXART_WIDTH_MAX, BOXART_HEIGHT_MAX,
+                            ui_components_background_get_decode_buffer())
+                        : ui_components_boxart_init_mem(
+                            metadata_image_names[previous_metadata_image_index], data, size,
+                            BOXART_WIDTH_MAX, BOXART_HEIGHT_MAX);
+                }
+                if (boxart == NULL) {
+                    ui_components_background_reload();
+                }
+            } else {
+                boxart = ui_components_boxart_init(
+                    menu->storage_prefix,
+                    menu->load.rom_info.game_code,
+                    menu->load.rom_info.title,
+                    metadata_image_types[previous_metadata_image_index]
+                );
+            }
+        }
+        if (boxart == NULL) {
+            menu_show_error(menu, "Could not swap boxart image");
+        }
     }
 }
 
@@ -558,8 +822,65 @@ static bool rom_requires_missing_expansion_pak (menu_t *menu) {
     return (menu->load.rom_info.features.expansion_pak == EXPANSION_PAK_REQUIRED) && !is_memory_expanded();
 }
 
+/** @brief Check whether this ROM has cheats enabled and at least one enabled cheat code loaded. */
+static bool rom_has_enabled_cheats_available (menu_t *menu) {
+    if (!is_memory_expanded() || !menu->load.rom_info.settings.cheats_enabled ||
+        !cheats_loaded_for_rom_path(menu->load.rom_path)) {
+        return false;
+    }
+    uint32_t tmp_cheats[MAX_CHEAT_CODE_ARRAYLIST_SIZE];
+    size_t cheat_item_count = generate_enabled_cheats_array(get_cheat_codes(), tmp_cheats);
+    return cheat_item_count > 2; // account for at least one valid cheat code, excluding the trailing zeros
+}
+
+/**
+ * @brief Check whether this ROM uses the Advanced Homebrew ROM Header ID convention
+ *        (game code xEDx).
+ *
+ * This is only a candidate signal, not proof the ROM was built with libdragon: ROM hacks
+ * of commercial titles also commonly adopt this game code while still being built on the
+ * original, unmodified libUltra ROM, where the standard SDK version/clock rate/check code
+ * fields remain valid. Callers must additionally confirm an embedded libdragon version
+ * entry (see rom_info_read_libdragon_version()) before treating those fields as invalid.
+ */
+static bool rom_is_homebrew_id (menu_t *menu) {
+    return (menu->load.rom_info.game_code[1] == 'E' && menu->load.rom_info.game_code[2] == 'D');
+}
+
+/** @brief Lazily compute the libdragon SDK version info shown for homebrew ROMs. */
+static void compute_advanced_homebrew_info (menu_t *menu) {
+    if (advanced_homebrew_info_computed) {
+        return;
+    }
+    advanced_homebrew_info_computed = true;
+
+    rom_info_read_libdragon_version(menu->load.rom_path, &advanced_homebrew_libdragon_version);
+}
+
+static void confirm_launch_with_cheats (menu_t *menu, void *arg) {
+    (void)arg;
+    boot_without_cheats = false;
+    menu->load_pending.rom_file = true;
+}
+
+static void confirm_launch_without_cheats (menu_t *menu, void *arg) {
+    (void)arg;
+    boot_without_cheats = true;
+    menu->load_pending.rom_file = true;
+}
+
+static component_context_menu_t cheats_load_confirm_menu = { .list = {
+    { .text = "Launch with Cheats", .action = confirm_launch_with_cheats },
+    { .text = "Launch without Cheats", .action = confirm_launch_without_cheats },
+    COMPONENT_CONTEXT_MENU_LIST_END,
+}};
+
 static void process (menu_t *menu) {
     if (ui_components_context_menu_process(menu, &options_context_menu)) {
+        return;
+    }
+
+    if (ui_components_context_menu_process(menu, &cheats_load_confirm_menu)) {
         return;
     }
 
@@ -578,6 +899,9 @@ static void process (menu_t *menu) {
         if (rom_requires_missing_expansion_pak(menu)) {
             show_expansion_pak_warning = true;
             sound_play_effect(SFX_ERROR);
+        } else if (rom_has_enabled_cheats_available(menu)) {
+            ui_components_context_menu_show(&cheats_load_confirm_menu);
+            sound_play_effect(SFX_SETTING);
         } else {
             menu->load_pending.rom_file = true;
         }
@@ -601,6 +925,17 @@ static void process (menu_t *menu) {
             show_advanced_info_message = true;
         }
         sound_play_effect(SFX_SETTING);
+    } else if (menu->actions.go_down) {
+        if (full_description_cache && full_description_cache[0] != '\0') {
+            // Hand ownership of the cached description off to the text viewer; it will
+            // free it when closed. Clear our own references so deinit()/a later reload
+            // don't touch the now-transferred buffer.
+            menu->text_viewer.content = full_description_cache;
+            menu->text_viewer.return_mode = MENU_MODE_LOAD_ROM;
+            full_description_cache = NULL;
+            menu->next_mode = MENU_MODE_TEXT_VIEWER;
+            sound_play_effect(SFX_SETTING);
+        }
     } else if (menu->actions.go_right) {
         iterate_metadata_image(menu, 1);
         sound_play_effect(SFX_CURSOR);
@@ -633,7 +968,7 @@ static void draw (menu_t *menu, surface_t *d) {
         ui_components_main_text_draw(
             STL_DEFAULT,
             ALIGN_LEFT, VALIGN_TOP,
-            "\n\n\n\t%.120s\n",
+            "\n\n\n\t%s\n",
             format_rom_description(menu)
             
         );
@@ -655,7 +990,7 @@ static void draw (menu_t *menu, surface_t *d) {
             ,
             
             format_rom_save_type(rom_info_get_save_type(&menu->load.rom_info), menu->load.rom_info.features.controller_pak),
-            format_rom_tv_type(rom_info_get_tv_type(&menu->load.rom_info)),
+            format_rom_tv_type(rom_info_get_tv_type(&menu->load.rom_info), menu->load.rom_info.features.region_free),
             format_rom_expansion_pak_info(menu->load.rom_info.features.expansion_pak),
             format_rom_pak_feature_info(menu->load.rom_info.features.rumble_pak),
             format_rom_pak_feature_info(menu->load.rom_info.features.transfer_pak),
@@ -667,7 +1002,7 @@ static void draw (menu_t *menu, surface_t *d) {
         ui_components_actions_bar_text_draw(
             STL_DEFAULT,
             ALIGN_LEFT, VALIGN_TOP,
-            "A: Load and run ROM\n"
+            "A: Launch ROM\n"
             "B: Back\n"
         );
 
@@ -722,21 +1057,58 @@ static void draw (menu_t *menu, surface_t *d) {
         }
 
         if (show_advanced_info_message) {
-            ui_components_messagebox_draw(
-                "ADVANCED ROM INFO\n"
-                "\n"
-                "Boot address: 0x%08lX\n"
-                "SDK version: %.1f%c\n"
-                "Clock Rate: %.2fMHz\n"
-                "Check code: 0x%016llX\n"
-                "Endianness: %s\n\n\n"
-                "Press START to return.\n",
-                menu->load.rom_info.boot_address,
-                (menu->load.rom_info.libultra.version / 10.0f), menu->load.rom_info.libultra.revision,
-                menu->load.rom_info.clock_rate,
-                menu->load.rom_info.check_code,
-                format_rom_endianness(menu->load.rom_info.endianness)
-            );
+            bool show_libdragon_info = false;
+            if (rom_is_homebrew_id(menu)) {
+                // Only trust the libdragon-specific display once we've actually found its
+                // embedded version info. ROM hacks also commonly adopt the "xEDx" game code
+                // convention while still being built on the original, unmodified libUltra
+                // ROM, in which case the standard fields below remain valid.
+                compute_advanced_homebrew_info(menu);
+                show_libdragon_info = advanced_homebrew_libdragon_version.found;
+            }
+
+            if (show_libdragon_info) {
+                // Fields that are only meaningfully populated by official SDK/devkit
+                // tooling (SDK version, clock rate, check code) aren't valid for homebrew
+                // ROMs built with libdragon; show its own embedded version info instead,
+                // and omit the rest rather than display misleading values.
+                char advanced_info_buffer[512];
+                int offset = snprintf(advanced_info_buffer, sizeof(advanced_info_buffer),
+                    "ADVANCED ROM INFO\n"
+                    "\n"
+                    "Boot address: 0x%08lX\n"
+                    "SDK version: libdragon %s%s (%s, %.7s)\n",
+                    menu->load.rom_info.boot_address,
+                    advanced_homebrew_libdragon_version.branch,
+                    advanced_homebrew_libdragon_version.dirty ? "*" : "",
+                    advanced_homebrew_libdragon_version.commit_date,
+                    advanced_homebrew_libdragon_version.hash
+                );
+
+                snprintf(advanced_info_buffer + offset, sizeof(advanced_info_buffer) - offset,
+                    "Endianness: %s\n\n\n"
+                    "Press START to return.\n",
+                    format_rom_endianness(menu->load.rom_info.endianness)
+                );
+
+                ui_components_messagebox_draw("%s", advanced_info_buffer);
+            } else {
+                ui_components_messagebox_draw(
+                    "ADVANCED ROM INFO\n"
+                    "\n"
+                    "Boot address: 0x%08lX\n"
+                    "SDK version: %.1f%c\n"
+                    "Clock Rate: %.2fMHz\n"
+                    "Check code: 0x%016llX\n"
+                    "Endianness: %s\n\n\n"
+                    "Press START to return.\n",
+                    menu->load.rom_info.boot_address,
+                    (menu->load.rom_info.libultra.version / 10.0f), menu->load.rom_info.libultra.revision,
+                    menu->load.rom_info.clock_rate,
+                    menu->load.rom_info.check_code,
+                    format_rom_endianness(menu->load.rom_info.endianness)
+                );
+            }
         }
 
         if (show_expansion_pak_warning) {
@@ -749,6 +1121,7 @@ static void draw (menu_t *menu, surface_t *d) {
         }
 
         ui_components_context_menu_draw(&options_context_menu);
+        ui_components_context_menu_draw(&cheats_load_confirm_menu);
 #ifdef FEATURE_AUTOLOAD_ROM_ENABLED
     }
 #endif
@@ -815,8 +1188,11 @@ static void load (menu_t *menu) {
         default: menu->boot_params->tv_type = BOOT_TV_TYPE_PASSTHROUGH; break;
     }
 
-    // Handle cheat codes only if Expansion Pak is present and cheats are enabled
-    if (is_memory_expanded() && menu->load.rom_info.settings.cheats_enabled) {
+    // Handle cheat codes only if Expansion Pak is present, cheats are enabled, and the
+    // user didn't choose to launch without them for this one boot (see
+    // confirm_launch_without_cheats()).
+    if (is_memory_expanded() && menu->load.rom_info.settings.cheats_enabled &&
+        !boot_without_cheats && cheats_loaded_for_rom_path(menu->load.rom_path)) {
         uint32_t tmp_cheats[MAX_CHEAT_CODE_ARRAYLIST_SIZE];
         size_t cheat_item_count = generate_enabled_cheats_array(get_cheat_codes(), tmp_cheats);
 
@@ -839,27 +1215,58 @@ static void load (menu_t *menu) {
             menu->boot_params->cheat_list = NULL;
         }
     } else {
-        debugf("Cheats disabled or Expansion Pak not present\n");
+        debugf("Cheats disabled, Expansion Pak not present, or launching without cheats\n");
         menu->boot_params->cheat_list = NULL;
     }
 
     menu->boot_params->clear_rdram = menu->load.rom_info.settings.clear_rdram_enabled;
 }
 
-static void deinit (void) {
-    ui_components_boxart_free(boxart);
-    boxart = NULL;
+/**
+ * @brief Reset cached metadata image scan state.
+ *
+ * `metadata_image_names` entries for embedded images are borrowed pointers into
+ * `menu->load.rom_info.meta` (boxart/cartart/screenshots); this must be called before
+ * that metadata is freed (rom_info_free_meta) or replaced, otherwise a later
+ * scan_metadata_images() no-op or image cycling could use stale/dangling names.
+ */
+static void reset_metadata_image_cache (void) {
     current_metadata_image_index = 0;
     metadata_images_scanned = false;
+    metadata_image_count = 0;
+    boxart_sd_fallback_attempted = false;
+    advanced_homebrew_info_computed = false;
+    memset(&advanced_homebrew_libdragon_version, 0, sizeof(advanced_homebrew_libdragon_version));
 
-    // Clear availability cache
-    for (uint16_t i = 0; i < metadata_image_filename_cache_length; i++) {
-        metadata_image_available[i] = false;
+    if (full_description_cache) {
+        free(full_description_cache);
+        full_description_cache = NULL;
     }
+    full_description_cache_loaded = false;
+
+    for (uint16_t i = 0; i < METADATA_IMAGE_CACHE_MAX; i++) {
+        metadata_image_available[i] = false;
+        metadata_image_embedded[i] = false;
+        metadata_image_names[i] = NULL;
+    }
+}
+
+static void deinit (void) {
+    ui_components_boxart_free(pending_boxart);
+    pending_boxart = NULL;
+    ui_components_boxart_free(boxart);
+    boxart = NULL;
+    ui_components_background_reload();
+    reset_metadata_image_cache();
 }
 
 
 void view_load_rom_init (menu_t *menu) {
+    // Must run unconditionally before any rom_info_free_meta()/rom_config_load() below:
+    // metadata_image_names may hold borrowed pointers into the ROM metadata about to be
+    // freed/replaced (e.g. on the Datel code editor return path, which skips deinit()).
+    reset_metadata_image_cache();
+
 #ifdef FEATURE_AUTOLOAD_ROM_ENABLED
     if (!menu->settings.rom_autoload_enabled) {
 #endif
@@ -888,6 +1295,7 @@ void view_load_rom_init (menu_t *menu) {
         show_advanced_info_message = false;
     }
     show_expansion_pak_warning = false;
+    boot_without_cheats = false;
 
     debugf("Load ROM: loading ROM info from %s\n", path_get(menu->load.rom_path));
     rom_err_t err = rom_config_load(menu->load.rom_path, &menu->load.rom_info);
@@ -907,6 +1315,16 @@ void view_load_rom_init (menu_t *menu) {
         menu->load.rom_info.settings.cheats_enabled = false;
     }
 
+    // Keep the in-memory cheat list in sync with the currently displayed ROM: cheats are
+    // applied straight from here (see load()) without requiring a Datel Code Editor visit.
+    // Skipped if already in sync for this exact ROM (e.g. returning from the Datel Code
+    // Editor, or from the full description view, or after re-enabling the setting), since
+    // the editor's "Apply to ROM" is intentionally volatile and must not be clobbered by
+    // reloading from the saved file.
+    if (menu->load.rom_info.settings.cheats_enabled && !cheats_loaded_for_rom_path(menu->load.rom_path)) {
+        load_cheats_for_rom_path(menu->load.rom_path);
+    }
+
     if (menu->load.rom_info.meta.size_limit_exceeded) {
         menu_show_error(menu, "ROM metadata was skipped\nmetadata.ini exceeds size limit");
     }
@@ -915,8 +1333,43 @@ void view_load_rom_init (menu_t *menu) {
     if (!menu->settings.rom_autoload_enabled) {
 #endif
         current_metadata_image_index = 0;
-        boxart = ui_components_boxart_init(menu->storage_prefix, menu->load.rom_info.game_code, menu->load.rom_info.title, IMAGE_BOXART_FRONT);
+        scan_metadata_images(menu);
+        if (metadata_image_count > 0 && metadata_image_available[0] && metadata_image_embedded[0]) {
+            uint8_t *data = NULL;
+            size_t size = 0;
+            if (!is_memory_expanded()) {
+                ui_components_background_image_free_only();
+            }
+            if (rom_info_extract_metadata_image(&menu->load.rom_info, metadata_image_names[0], &data, &size)) {
+                boxart = !is_memory_expanded()
+                    ? ui_components_boxart_init_mem_into(
+                        metadata_image_names[0], data, size,
+                        BOXART_WIDTH_MAX, BOXART_HEIGHT_MAX,
+                        ui_components_background_get_decode_buffer())
+                    : ui_components_boxart_init_mem(
+                        metadata_image_names[0], data, size,
+                        BOXART_WIDTH_MAX, BOXART_HEIGHT_MAX);
+            }
+            if (boxart == NULL) {
+                // The embedded entry passed the scan-time ZIP existence/size check but could
+                // not actually be extracted or decoded; fall back to SD-card artwork instead
+                // of leaving the ROM info screen without any boxart.
+                ui_components_background_reload();
+                boxart_sd_fallback_attempted = true;
+                boxart = ui_components_boxart_init(
+                    menu->storage_prefix, menu->load.rom_info.game_code,
+                    menu->load.rom_info.title, IMAGE_BOXART_FRONT
+                );
+            }
+        } else {
+            boxart_sd_fallback_attempted = true;
+            boxart = ui_components_boxart_init(
+                menu->storage_prefix, menu->load.rom_info.game_code,
+                menu->load.rom_info.title, IMAGE_BOXART_FRONT
+            );
+        }
         ui_components_context_menu_init(&options_context_menu);
+        ui_components_context_menu_init(&cheats_load_confirm_menu);
 #ifdef FEATURE_AUTOLOAD_ROM_ENABLED
     }
 #endif
@@ -926,6 +1379,37 @@ void view_load_rom_init (menu_t *menu) {
 void view_load_rom_display (menu_t *menu, surface_t *display) {
     process(menu);
 
+    if (pending_boxart && !pending_boxart->loading) {
+        if (pending_boxart->image) {
+            ui_components_boxart_free(boxart);
+            boxart = pending_boxart;
+            pending_boxart = NULL;
+        } else {
+            ui_components_boxart_free(pending_boxart);
+            pending_boxart = NULL;
+        }
+    }
+
+    if (boxart != NULL && !boxart->loading && boxart->image == NULL) {
+        // Decode failed (or produced no image), on either memory configuration; drop the
+        // unusable component. ui_components_background_reload() is a no-op if the
+        // background was never freed (i.e. on an expanded-memory system).
+        ui_components_background_reload();
+        ui_components_boxart_free(boxart);
+        boxart = NULL;
+
+        // Fall back to SD-card artwork instead of leaving the ROM info screen without any
+        // boxart, but only once per selected image: if the fallback itself fails to decode,
+        // retrying it here every frame would retry the same unusable file forever.
+        if (!boxart_sd_fallback_attempted) {
+            boxart_sd_fallback_attempted = true;
+            boxart = ui_components_boxart_init(
+                menu->storage_prefix, menu->load.rom_info.game_code,
+                menu->load.rom_info.title, IMAGE_BOXART_FRONT
+            );
+        }
+    }
+
     draw(menu, display);
 
     if (menu->load_pending.rom_file) {
@@ -934,8 +1418,13 @@ void view_load_rom_display (menu_t *menu, surface_t *display) {
     }
 
     if (menu->next_mode != MENU_MODE_LOAD_ROM && menu->next_mode != MENU_MODE_DATEL_CODE_EDITOR) {
-        menu->load.load_history_id = -1;
-        menu->load.load_favorite_id = -1;
+        // Preserve history/favorite context across a round-trip to the full description
+        // view, so view_load_rom_init() reloads the same ROM entry when we return,
+        // rather than falling back to whatever is currently selected in the browser.
+        if (menu->next_mode != MENU_MODE_TEXT_VIEWER) {
+            menu->load.load_history_id = -1;
+            menu->load.load_favorite_id = -1;
+        }
         deinit();
     }
 }
